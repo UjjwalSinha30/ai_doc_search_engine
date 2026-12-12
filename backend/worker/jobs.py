@@ -29,10 +29,10 @@ def ingest_document_job(file_path, original_filename, user_email, file_hash, doc
         db.rollback()
         doc = db.query(Document).filter(Document.id == document_id).first()
         if doc:
-            db.rollback()
             doc.status = "failed"
             doc.error_message = str(e)[:500]
             db.commit()
-            raise
+
+        raise
     finally:
         db.close()

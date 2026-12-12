@@ -146,6 +146,15 @@ export default function DocumentList({
                   {doc.page_count || '?'} page{doc.page_count !== 1 ? 's' : ''}
                   {doc.uploaded_at && ` • ${new Date(doc.uploaded_at).toLocaleDateString()}`}
                 </span>
+                <span className="text-xs text-gray-500 dark:text-gray-400">
+  Status: {doc.status}
+</span>
+
+{doc.status === "failed" && doc.error_message && (
+  <span className="text-xs text-red-600 dark:text-red-400">
+    {doc.error_message}
+  </span>
+)}
               </div>
             </button>
 

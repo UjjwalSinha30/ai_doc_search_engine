@@ -19,7 +19,7 @@ import torch
 
 # safe gpu detection
 device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"🔥 Embeddings using device: {device.upper()} | GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only'}")
+print(f"Embeddings using device: {device.upper()} | GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only'}")
 
 
 # =========================
@@ -75,8 +75,7 @@ def process_uploaded_file(
 
     file_path = Path(file_path)
     if not file_path.exists():
-        print(f"❌ File not found: {file_path}")
-        return
+        raise FileNotFoundError("The uploaded file could not be found.")
 
     try:
         # load document
@@ -91,17 +90,13 @@ def process_uploaded_file(
             loader = TextLoader(str(file_path), encoding="utf-8")
             print("📄 Extracting TXT/MD...")
         else:
-            print(f"❌ Unsupported type: {file_path.suffix}")
-            return
+            raise ValueError("This file type is not supported for indexing.")
         
         
         # documents = [page1_text, page2_text, ...]
         documents = loader.load()
-        if not documents:
-            raise RuntimeError(
-                f"PDF extraction failed (0 pages). "
-                f"File may be scanned or unsupported: {file_path}"
-            )    
+        if not documents or not any(doc.page_content.strip() for doc in documents):
+            raise ValueError("No readable text was found in this file.")
 
         print(f"✅ Extracted {len(documents)} page(s)/section(s)")
 
@@ -109,22 +104,19 @@ def process_uploaded_file(
         chunks = text_splitter.split_documents(documents)
         print(f"✂️ Split into {len(chunks)} chunks (1000 chars each)")
 
-        if not chunks:
-            print("⚠️ No text extracted — skipping")
-            return
+        if not chunks or not any(chunk.page_content.strip() for chunk in chunks):
+            raise ValueError("No readable text was found in this file.")
         
         # === SAVE METADATA TO MYSQL ===
         db = SessionLocal()
         try:
             user = db.query(User).filter(User.email == user_email).first()
             if not user:
-                print(f"⚠️ User not found: {user_email}")
-                return
+                raise ValueError("The document owner could not be found.")
 
             doc_record = db.query(Document).filter(Document.id == document_id).first()
             if not doc_record:
-                print("❌ Document not found for update")
-                return
+                raise ValueError("The document record could not be found.")
 
             doc_record.page_count = len(documents)
             doc_record.chunk_count = len(chunks)
@@ -132,9 +124,8 @@ def process_uploaded_file(
             print(f"💾 Document saved with ID: {document_id}")
 
         except Exception as e:
-            print(f"❌ DB error: {e}")
             db.rollback()
-            return
+            raise
         finally:
             db.close()
         
