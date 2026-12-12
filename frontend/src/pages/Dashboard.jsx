@@ -9,7 +9,7 @@ import { API_BASE } from "../api/api";
 function MessageLoading() {
   return (
     <div className="inline-flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-      <span>Reading document</span>
+      <span>Preparing your answer…</span>
       <span className="flex items-center gap-1">
         <span className="h-1.5 w-1.5 rounded-full bg-gray-400 animate-bounce [animation-delay:0ms]" />
         <span className="h-1.5 w-1.5 rounded-full bg-gray-400 animate-bounce [animation-delay:150ms]" />
@@ -29,7 +29,7 @@ export default function Dashboard() {
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null); // ← NEW
   const [sessionId, setSessionId] = useState(null);
-  
+
   useEffect(() => {
     requestAnimationFrame(() => {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -52,7 +52,7 @@ export default function Dashboard() {
     }
   };
 
-  const handleNewMessage = async (text, metadata = null) => {
+  const handleNewMessage = async (text, metadata = null, documentId = selectedDocument?.id ?? null) => {
     const userMsg = {
       id: Date.now(),
       role: "user",
@@ -75,6 +75,8 @@ export default function Dashboard() {
         content: "",
         citations: [],
         isStreaming: true,
+        retryText: text,
+        retryDocumentId: documentId,
       },
     ]);
 
@@ -86,62 +88,74 @@ export default function Dashboard() {
     try {
       const response = await fetch(`${API_BASE}/api/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${localStorage.getItem("access_token") || ""}`,
+        },
         credentials: "include",
         signal: controller.signal, // ← NEW: Attach signal
-        body: JSON.stringify({ 
-          message: text, 
-          document_id: selectedDocument?.id ?? null,
+        body: JSON.stringify({
+          message: text,
+          document_id: documentId,
           session_id: sessionId
         }),
       });
 
-      if (!response.ok) throw new Error("Chat failed");
+      if (!response.ok) {
+        throw new Error(response.status === 401 ? "Your session has expired. Please log in again." : `Chat request failed (${response.status}).`);
+      }
+      if (!response.body) throw new Error("The server returned an empty response.");
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      let buffer = "";
+      let completed = false;
 
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value);
-        const lines = chunk.split("\n\n");
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n\r?\n/);
+        buffer = lines.pop();
 
         for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6);
-          if (data === "[DONE]") continue;
+          const data = line.split(/\r?\n/)
+            .filter((part) => part.startsWith("data:"))
+            .map((part) => part.slice(5).replace(/^ /, ""))
+            .join("\n");
+          if (!data) continue;
+          if (data === "[DONE]") {
+            completed = true;
+            break;
+          }
 
-          try {
-            const parsed = JSON.parse(data);
+          const parsed = JSON.parse(data);
+          if (parsed.error) throw new Error("generation_failed");
 
-            if (parsed.content) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === aiMsgId 
-                    ? { ...m, content: m.content + parsed.content } 
-                    : m
-                )
-              );
-            }
+          if (parsed.content) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? { ...m, content: m.content + parsed.content }
+                  : m
+              )
+            );
+          }
 
-            if (parsed.citations) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === aiMsgId
-                    ? { ...m, citations: parsed.citations }
-                    : m
-                )
-              );
-            }
-            if (parsed.session_id) {
-              setSessionId(parsed.session_id);
-            }
-          } catch {
-            // Silent ignore for streaming chunks
+          if (parsed.citations) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? { ...m, citations: parsed.citations }
+                  : m
+              )
+            );
+          }
+          if (parsed.session_id) {
+            setSessionId(parsed.session_id);
           }
         }
+        if (completed) break;
+        if (done) throw new Error("The response ended unexpectedly. Please try again.");
       }
     } catch (err) {
       // Handle abort vs real error
@@ -149,18 +163,23 @@ export default function Dashboard() {
         console.log("Streaming stopped by user");
       } else {
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === aiMsgId
-              ? { ...m, content: m.content || "Sorry, something went wrong." }
-              : m
-          )
+          prev.map((m) => {
+            if (m.id !== aiMsgId) return m;
+
+            return {
+              ...m,
+              error: m.content
+                ? "Answer incomplete. Please try again."
+                : "Could not generate an answer. Please try again.",
+            };
+          })
         );
       }
     } finally {
       // ← NEW: Always cleanup
       setIsStreaming(false);
       abortControllerRef.current = null;
-      
+
       setMessages((prev) =>
         prev.map((m) =>
           m.id === aiMsgId ? { ...m, isStreaming: false } : m
@@ -174,9 +193,8 @@ export default function Dashboard() {
     const systemMsg = {
       id: Date.now(),
       role: "system",
-      content: `Now chatting about: **${doc.filename}** (${doc.page_count} page${
-        doc.page_count !== 1 ? "s" : ""
-      })`,
+      content: `Now chatting about: **${doc.filename}** (${doc.page_count} page${doc.page_count !== 1 ? "s" : ""
+        })`,
     };
     setMessages((prev) => [...prev, systemMsg]);
     setSelectedDocument(doc);
@@ -281,77 +299,93 @@ export default function Dashboard() {
             </div>
           ) : (
             <div className="mx-auto w-full max-w-3xl">
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`flex ${
-                  msg.role === "user"
+              {messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex ${msg.role === "user"
                     ? "justify-end"
                     : msg.role === "system"
-                    ? "justify-center"
-                    : "justify-start"
-                } mb-6 animate-fade-in`}
-              >
-                {msg.role === "system" ? (
-                  <div className="px-5 py-2.5 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 rounded-full text-sm font-medium shadow-sm">
-                    {msg.content}
-                  </div>
-                ) : (
-                  <div
-                    className={`max-w-[88%] sm:max-w-2xl px-5 py-4 text-sm sm:text-[15px] leading-relaxed transition-all duration-200
-                      ${
-                        msg.role === "user"
+                      ? "justify-center"
+                      : "justify-start"
+                    } mb-6 animate-fade-in`}
+                >
+                  {msg.role === "system" ? (
+                    <div className="px-5 py-2.5 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 rounded-full text-sm font-medium shadow-sm">
+                      {msg.content}
+                    </div>
+                  ) : (
+                    <div
+                      className={`max-w-[88%] sm:max-w-2xl px-5 py-4 text-sm sm:text-[15px] leading-relaxed transition-all duration-200
+                      ${msg.role === "user"
                           ? "rounded-2xl rounded-br-md bg-indigo-600 text-white shadow-sm"
                           : "rounded-2xl rounded-bl-md bg-white dark:bg-gray-900 border border-gray-200/80 dark:border-gray-800 text-gray-900 dark:text-gray-100 shadow-sm"
-                      }`}
-                  >
-                    <div className="whitespace-pre-wrap">
-                      {msg.content || (msg.isStreaming && <MessageLoading />)}
-                    </div>
-
-                    {msg.file && (
-                      <p className="text-xs mt-2 opacity-80">
-                        {msg.file.status === "error" ? "Upload failed" : "Uploaded"}: {msg.file.name}
-                      </p>
-                    )}
-
-                    {msg.isStreaming && msg.content && (
-                      <div className="flex gap-1 mt-2">
-                        <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:0ms]"></span>
-                        <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:150ms]"></span>
-                        <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:300ms]"></span>
+                        }`}
+                    >
+                      <div className="whitespace-pre-wrap">
+                        {msg.content || (msg.isStreaming && <MessageLoading />)}
                       </div>
-                    )}
+                      {msg.error && (
+                        <div className="mt-2">
+                          <p className="text-sm text-red-600 dark:text-red-400" role="alert">
+                            {msg.error}
+                          </p>
 
-                    {msg.citations?.length > 0 && (
-                      <div className="mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-800">
-                        <p className="text-[11px] font-semibold text-gray-400 dark:text-gray-500 mb-2 tracking-wide uppercase">
-                          Sources
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {getSourceSummary(msg.citations).map((cite) => (
-                            <span
-                              key={cite.source}
-                              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-600 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-400"
-                            >
-                              <span className="truncate max-w-[220px] font-medium text-gray-700 dark:text-gray-300">
-                                {cite.source}
-                              </span>
-                              <span className="text-gray-400 dark:text-gray-500">·</span>
-                              <span className="shrink-0 text-gray-500 dark:text-gray-400">
-                                {cite.pages.length > 0
-                                  ? `p. ${cite.pages.slice(0, 4).join(", ")}${cite.pages.length > 4 ? "+" : ""}`
-                                  : `${cite.count} refs`}
-                              </span>
-                            </span>
-                          ))}
+                          <button
+                            type="button"
+                            disabled={isStreaming}
+                            onClick={() => handleNewMessage(msg.retryText, null, msg.retryDocumentId)}
+                            className="mt-2 rounded-md border border-gray-300 px-3 py-1 text-sm
+                 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50
+                 dark:border-gray-700 dark:hover:bg-gray-800"
+                          >
+                            Retry
+                          </button>
                         </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+                      )}
+
+                      {msg.file && (
+                        <p className="text-xs mt-2 opacity-80">
+                          {msg.file.status === "error" ? "Upload failed" : "Uploaded"}: {msg.file.name}
+                        </p>
+                      )}
+
+                      {msg.isStreaming && msg.content && (
+                        <div className="flex gap-1 mt-2">
+                          <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:0ms]"></span>
+                          <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:150ms]"></span>
+                          <span className="w-2 h-2 bg-current rounded-full animate-bounce [animation-delay:300ms]"></span>
+                        </div>
+                      )}
+
+                      {msg.citations?.length > 0 && (
+                        <div className="mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-800">
+                          <p className="text-[11px] font-semibold text-gray-400 dark:text-gray-500 mb-2 tracking-wide uppercase">
+                            Sources
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {getSourceSummary(msg.citations).map((cite) => (
+                              <span
+                                key={cite.source}
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-600 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-400"
+                              >
+                                <span className="truncate max-w-[220px] font-medium text-gray-700 dark:text-gray-300">
+                                  {cite.source}
+                                </span>
+                                <span className="text-gray-400 dark:text-gray-500">·</span>
+                                <span className="shrink-0 text-gray-500 dark:text-gray-400">
+                                  {cite.pages.length > 0
+                                    ? `p. ${cite.pages.slice(0, 4).join(", ")}${cite.pages.length > 4 ? "+" : ""}`
+                                    : `${cite.count} refs`}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           )}
           <div ref={messagesEndRef} />
@@ -360,8 +394,8 @@ export default function Dashboard() {
         {/* Chat Input - Pass isStreaming and stop handler */}
         <div className="sticky bottom-0 z-30 bg-white dark:bg-gray-950 border-t border-gray-200 dark:border-gray-800 shadow-lg">
           <div className="mx-auto w-full max-w-3xl">
-            <ChatInput 
-              onSend={handleNewMessage} 
+            <ChatInput
+              onSend={handleNewMessage}
               isStreaming={isStreaming}
               onStop={handleStopStreaming}
             />

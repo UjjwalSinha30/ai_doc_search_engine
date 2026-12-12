@@ -494,7 +494,7 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
 
         except Exception as e:
             logger.error("Stream error: %s", str(e), exc_info=True)
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield f"data: {json.dumps({'error': 'unable to generate an answer.'})}\n\n"
         finally:
             logger.info("Saving %s messages for session %s", len(messages), session_id)
             save_history(user_email, session_id, messages)
