@@ -9,7 +9,7 @@ from rank_bm25 import BM25Okapi
 
 # Safe GPU detection (same pattern as pipeline.py)
 device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"🔥 Reranker using device: {device.upper()} | GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only'}")
+print(f"Reranker using device: {device.upper()} | GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only'}")
 # Load the re-ranker model once (global variable)
 RERANKER_MODEL = CrossEncoder("BAAI/bge-reranker-v2-m3", device=device)
 
@@ -40,6 +40,9 @@ def rerank_chunks(
     
     # get relevance scores (higher = better match)
     scores = RERANKER_MODEL.predict(pairs)
+    print(f"Reranker scores for question: {query}")
+    for i, score in enumerate(scores):
+        print(f"  Candidate {i + 1}: {float(score):.3f}")
     
     # log scores 
     # print(f"🔍 Reranker scores for query '{query}':")

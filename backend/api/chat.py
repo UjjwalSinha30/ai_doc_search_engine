@@ -15,10 +15,13 @@ from pydantic import BaseModel
 from api.helpers import extract, get_document_chunks, rerank_chunks, search, summarize
 from utils.utils import get_current_user
 
-
-LANGSMITH_TRACING = os.getenv("LANGSMITH_TRACING") or os.getenv("LANGCHAIN_TRACING_V2", "false")
+LANGSMITH_TRACING = os.getenv("LANGSMITH_TRACING") or os.getenv(
+    "LANGCHAIN_TRACING_V2", "false"
+)
 LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY", "")
-LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT", "rag-knowledge-engine")
+LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT") or os.getenv(
+    "LANGCHAIN_PROJECT", "rag-knowledge-engine"
+)
 
 os.environ["LANGSMITH_TRACING"] = LANGSMITH_TRACING
 os.environ["LANGSMITH_API_KEY"] = LANGSMITH_API_KEY
@@ -72,11 +75,15 @@ def rag_search_base(
         return "Error: User not authenticated.", []
 
     if is_overview_query(query):
-        docs, metas = get_document_chunks(document_id=document_id, user_email=user_email)
+        docs, metas = get_document_chunks(
+            document_id=document_id, user_email=user_email
+        )
         if docs:
             summary_docs = docs[:6]
             summary_metas = metas[:6]
-            return summarize(docs, max_length=1200), build_citations(summary_docs, summary_metas)
+            return summarize(docs, max_length=1200), build_citations(
+                summary_docs, summary_metas
+            )
 
     docs, metas = search(query=query, document_id=document_id, user_email=user_email)
     logger.info("Raw retrieval: %s chunks for query '%s'", len(docs), query)
@@ -91,10 +98,10 @@ def rag_search_base(
         threshold=0.3,
     )
     if not reranked_docs:
-        logger.info("Reranker returned no chunks; falling back to top retrieved chunks.")
-        fallback_docs = docs[:4]
-        fallback_metas = metas[:4]
-        return "\n\n".join(fallback_docs), build_citations(fallback_docs, fallback_metas)
+        logger.info(
+            "No retrieved chunks met the reranker threshold."
+        )
+        return "No relevant information found.", []
 
     return "\n\n".join(reranked_docs), build_citations(reranked_docs, reranked_metas)
 
@@ -259,21 +266,16 @@ def validate_and_clean_args(tool_name: str, args: dict) -> dict:
 SYSTEM_PROMPT = """You are an intelligent document assistant with access to the user's uploaded documents.
 
 CRITICAL RULES:
-1. ONLY say "I don't have information about that in your uploaded documents" when:
-   - the rag_search tool returns exactly "No relevant information found."
-   - OR the tool returns empty / no chunks at all.
+1. For questions about uploaded documents, answer only what the retrieved
+   passages support. Do not invent facts or fill gaps with general knowledge.
 
-2. If the tool returns ANY content, even partial content, you MUST:
-   - Use that content as the basis for your answer.
-   - Never ignore it or say you don't have information.
-   - Summarize, explain, or quote from it naturally.
-   - Cite source file name and page when possible.
+2. If the passages answer only part of the question, explain the supported
+   part and identify what information is missing.
 
-3. NEVER make up information or use external/general knowledge for questions that are clearly about the user's documents.
+3. If the passages are irrelevant or do not provide enough evidence, say
+   that the available documents do not provide enough information.
 
-4. When information IS found, always include citations like [filename, page X] where available.
-
-5. If retrieved content is not directly relevant, politely say so and ask for clarification. Do not default to "no information" unless truly nothing was found.
+4. Cite the source filename and page when available. Do not invent citations.
 
 TOOL USAGE RULES:
 - Use rag_search for factual retrieval.
@@ -333,17 +335,37 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
                     used_documents = True
                     final_citations = build_citations(docs, metas)
                     context = summarize(docs, max_length=1800)
+
+                    previous_answer = next(
+                        (
+                            message.content
+                            for message in reversed(history)
+                            if isinstance(message, AIMessage)
+                            and isinstance(message.content, str)
+                            and message.content.strip()
+                        ),
+                        None,
+                    )
+
                     overview_messages = [
                         SystemMessage(
                             content=(
-                                "Answer the user's question using only the provided document context. "
-                                "Do not mention tools, function calls, JSON, or implementation details. "
-                                "For follow-up requests, expand on the previous answer with concrete details from the context."
+                                "Answer the user's question using only the retrieved document context. "
+                                "Answer only what the passages support. If they answer only part of the "
+                                "question, explain what is supported and identify what is missing. "
+                                "If the evidence is insufficient or irrelevant, say so. "
+                                "Do not invent facts or citations. "
+                                "The previous answer is only for understanding the follow-up; "
+                                "it is not evidence. Expand on it only when the document context "
+                                "supports the additional details. "
+                                "Ignore example questions or unrelated questions in the context."
                             )
                         ),
                         HumanMessage(
                             content=(
-                                f"Question: {request.message}\n\n"
+                                f"Previous answer, for conversation context only:\n"
+                                f"{previous_answer or 'No previous answer is available.'}\n\n"
+                                f"Current question: {request.message}\n\n"
                                 f"Document context:\n{context}"
                             )
                         ),
@@ -387,9 +409,13 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
                 direct_rag_messages = [
                     SystemMessage(
                         content=(
-                            "Answer only the user's current question using only the retrieved document context. "
-                            "If the context contains example questions or unrelated questions, ignore them. "
-                            "Do not answer questions the user did not ask."
+                            "Answer the user's current question using only the retrieved "
+                            "document context. Answer only what the passages support. "
+                            "If they answer only part of the question, explain what is "
+                            "supported and identify what is missing. "
+                            "If the evidence is insufficient or irrelevant, say so. "
+                            "Do not invent facts or citations. "
+                            "Ignore example questions or unrelated questions in the context."
                         )
                     ),
                     HumanMessage(
@@ -436,14 +462,18 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
                         ):
                             cleaned_args["document_id"] = request.document_id
 
-                        logger.info("Cleaned args: %s", json.dumps(cleaned_args, indent=2))
+                        logger.info(
+                            "Cleaned args: %s", json.dumps(cleaned_args, indent=2)
+                        )
 
                         if tool_name == "rag_search":
                             if not cleaned_args.get("query"):
                                 result = "Error: Search query cannot be empty. Please provide a search term."
                                 final_citations = []
                             else:
-                                result, final_citations = execute_rag_search(cleaned_args)
+                                result, final_citations = execute_rag_search(
+                                    cleaned_args
+                                )
                         elif tool_name == "rag_summarize":
                             result = execute_rag_summarize(cleaned_args)
                         elif tool_name == "rag_extract":
