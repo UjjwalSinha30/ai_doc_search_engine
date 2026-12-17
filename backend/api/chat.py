@@ -333,8 +333,55 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
                 )
                 if docs:
                     used_documents = True
-                    final_citations = build_citations(docs, metas)
-                    context = summarize(docs, max_length=1800)
+
+                    if (
+                        request.document_id is not None
+                        and is_document_followup_query(request.message)
+                        and not is_overview_query(request.message)
+                    ):
+                        previous_question = next(
+                            (
+                                message.content
+                                for message in reversed(history)
+                                if isinstance(message, HumanMessage)
+                                and isinstance(message.content, str)
+                                and message.content.strip()
+                                and not is_document_followup_query(message.content)
+                            ),
+                            None,
+                        )
+
+                        if not previous_question:
+                            content = "Please ask a question about the document first."
+                            messages.append(AIMessage(content=content))
+                            yield f"data: {json.dumps({'content': content})}\n\n"
+                            yield f"data: {json.dumps({'citations': []})}\n\n"
+                            return
+
+                        context, final_citations = rag_search_base(
+                            query=previous_question,
+                            document_id=request.document_id,
+                            user_email=user_email,
+                        )
+
+                        if (
+                            not context.strip()
+                            or context == "No relevant information found."
+                            or context.startswith("Error:")
+                        ):
+                            content = (
+                                "I couldn't find enough relevant information "
+                                "to expand on the previous answer."
+                            )
+                            messages.append(AIMessage(content=content))
+                            yield f"data: {json.dumps({'content': content})}\n\n"
+                            yield f"data: {json.dumps({'citations': []})}\n\n"
+                            return
+                    else:
+                        final_citations = build_citations(docs, metas)
+                        context = summarize(docs, max_length=1800)
+
+                    # logger.info("Follow-up document context:\n%s", context)
 
                     previous_answer = next(
                         (
